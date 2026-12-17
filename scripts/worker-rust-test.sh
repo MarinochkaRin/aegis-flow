@@ -6,8 +6,8 @@ cd "$ROOT"
 
 command -v cargo >/dev/null || { echo 'cargo is required' >&2; exit 1; }
 command -v docker >/dev/null || { echo 'docker is required' >&2; exit 1; }
-[[ -f compose.postgres.yml && -f db/migrations/0001_init.sql ]] || {
-  echo 'Run from an Aegis Flow repo with Compose and db/migrations/0001_init.sql' >&2
+[[ -f compose.postgres.yml && -d db/migrations ]] || {
+  echo 'Run from an Aegis Flow repo with Compose and db/migrations' >&2
   exit 1
 }
 
@@ -52,9 +52,12 @@ docker compose -f compose.postgres.yml exec -T postgres \
 created=1
 echo "Temporary worker test database created: $TEST_DB"
 
-docker compose -f compose.postgres.yml exec -T postgres \
-  psql -X -v ON_ERROR_STOP=1 -U aegis_flow -d "$TEST_DB" \
-  < db/migrations/0001_init.sql >/dev/null
+for migration in db/migrations/*.sql; do
+  echo "Applying $migration"
+  docker compose -f compose.postgres.yml exec -T postgres \
+    psql -X -v ON_ERROR_STOP=1 -U aegis_flow -d "$TEST_DB" \
+    < "$migration" >/dev/null
+done
 
 AEGIS_TEST_DATABASE_URL="host=127.0.0.1 port=55432 user=aegis_flow password=aegis_flow_dev_only dbname=$TEST_DB" \
   cargo test -p flow-worker --test worker_pg -- --nocapture

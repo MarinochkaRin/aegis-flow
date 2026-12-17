@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use flow_domain::{ActivityId, ActivityOutcome, Attempt, LeaseToken, WorkflowId};
+use flow_domain::{ActivityId, ActivityOutcome, Attempt, LeaseToken, Reconciliation, WorkflowId};
 use thiserror::Error;
 use tokio_postgres::Client;
 
@@ -20,9 +20,15 @@ pub enum StorageError {
     InvalidDuration,
     #[error("database returned invalid attempt: {0}")]
     InvalidAttempt(i64),
-    #[error("RetryableFailure requires a durable next-available timestamp or retry delay")]
+    #[error(
+        "RetryableFailure and SafeToRetry reconciliation require a durable \
+         next-available timestamp or retry delay"
+    )]
     MissingRetryTimestamp,
-    #[error("only RetryableFailure accepts a next-available timestamp or retry delay")]
+    #[error(
+        "only RetryableFailure and SafeToRetry reconciliation accept a \
+         next-available timestamp or retry delay"
+    )]
     UnexpectedRetryTimestamp,
 }
 
@@ -169,6 +175,46 @@ impl PgStorage {
         Ok(row.get(0))
     }
 
+    /// Resolves an `Ambiguous` activity using evidence the engine cannot
+    /// gather itself.
+    ///
+    /// The caller must have checked the external system first; this records
+    /// only which resolution was established. No lease token is involved
+    /// because an `Ambiguous` activity has no owner.
+    ///
+    /// `Reconciliation::SafeToRetry` requires `Some(delay)`, which PostgreSQL
+    /// applies to its own `clock_timestamp()`. Other resolutions require None.
+    ///
+    /// `false` means the activity was absent or no longer `Ambiguous`. It is
+    /// never evidence about the state of the external system.
+    pub async fn reconcile_activity(
+        &self,
+        activity_id: ActivityId,
+        resolution: Reconciliation,
+        retry_delay: Option<Duration>,
+    ) -> Result<bool, StorageError> {
+        validate_retry_value(
+            matches!(resolution, Reconciliation::SafeToRetry),
+            retry_delay.is_some(),
+        )?;
+        let retry_interval = match retry_delay {
+            Some(delay) => Some(interval_literal(delay, true)?),
+            None => None,
+        };
+        let row = self
+            .client
+            .query_one(
+                "SELECT aegis.reconcile_activity($1, $2, $3::text::interval)",
+                &[
+                    &activity_id.as_uuid(),
+                    &resolution_label(resolution),
+                    &retry_interval,
+                ],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     /// Moves up to 100 expired Running activities to RetryWaiting or Ambiguous
     /// according to their immutable effect policy. Zero delay is permitted.
     pub async fn recover_expired(&self, retry_delay: Duration) -> Result<i32, StorageError> {
@@ -202,15 +248,35 @@ fn outcome_label(outcome: ActivityOutcome) -> &'static str {
     }
 }
 
+fn resolution_label(resolution: Reconciliation) -> &'static str {
+    match resolution {
+        Reconciliation::ConfirmedSuccess => "ConfirmedSuccess",
+        Reconciliation::ConfirmedFailure => "ConfirmedFailure",
+        Reconciliation::SafeToRetry => "SafeToRetry",
+    }
+}
+
+/// A retry value is required by exactly those outcomes and resolutions that
+/// schedule another attempt, and rejected for every other one.
+fn validate_retry_value(
+    expects_retry_value: bool,
+    retry_value_present: bool,
+) -> Result<(), StorageError> {
+    match (expects_retry_value, retry_value_present) {
+        (true, false) => Err(StorageError::MissingRetryTimestamp),
+        (false, true) => Err(StorageError::UnexpectedRetryTimestamp),
+        (true, true) | (false, false) => Ok(()),
+    }
+}
+
 fn validate_retry_timestamp(
     outcome: ActivityOutcome,
     retry_value_present: bool,
 ) -> Result<(), StorageError> {
-    match (outcome, retry_value_present) {
-        (ActivityOutcome::RetryableFailure, false) => Err(StorageError::MissingRetryTimestamp),
-        (ActivityOutcome::RetryableFailure, true) | (_, false) => Ok(()),
-        (_, true) => Err(StorageError::UnexpectedRetryTimestamp),
-    }
+    validate_retry_value(
+        matches!(outcome, ActivityOutcome::RetryableFailure),
+        retry_value_present,
+    )
 }
 
 /// Build a parameterized PostgreSQL INTERVAL literal without rounding a
@@ -263,5 +329,38 @@ mod tests {
             validate_retry_timestamp(ActivityOutcome::Success, true),
             Err(StorageError::UnexpectedRetryTimestamp)
         ));
+    }
+
+    #[test]
+    fn retry_value_rules_match_reconciliation_results() {
+        for resolution in [
+            Reconciliation::ConfirmedSuccess,
+            Reconciliation::ConfirmedFailure,
+        ] {
+            let expects = matches!(resolution, Reconciliation::SafeToRetry);
+            assert!(validate_retry_value(expects, false).is_ok());
+            assert!(matches!(
+                validate_retry_value(expects, true),
+                Err(StorageError::UnexpectedRetryTimestamp)
+            ));
+        }
+        assert!(validate_retry_value(true, true).is_ok());
+        assert!(matches!(
+            validate_retry_value(true, false),
+            Err(StorageError::MissingRetryTimestamp)
+        ));
+    }
+
+    #[test]
+    fn reconciliation_labels_match_the_sql_contract() {
+        assert_eq!(
+            resolution_label(Reconciliation::ConfirmedSuccess),
+            "ConfirmedSuccess"
+        );
+        assert_eq!(
+            resolution_label(Reconciliation::ConfirmedFailure),
+            "ConfirmedFailure"
+        );
+        assert_eq!(resolution_label(Reconciliation::SafeToRetry), "SafeToRetry");
     }
 }

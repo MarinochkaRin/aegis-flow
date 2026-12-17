@@ -21,6 +21,7 @@ connection pooling and production retry policy are later milestones.
 - `finish_activity(id, token, outcome, retry_at) -> bool`
 - `recover_expired(retry_delay) -> count`
 - `release_due_retries() -> count`
+- `reconcile_activity(id, resolution, retry_delay) -> bool`
 
 A `None` from heartbeat or `false` from completion means the DB rejected the
 operation (possibly because of expiry). It does **not** establish whether
@@ -45,9 +46,14 @@ clients** observe the same behavior through the Rust adapter, plus ID/attempt
 mapping, heartbeat and stale completion rejection.
 
 `scripts/pg-rust-test.sh` creates a temporary, disposable database, applies
-our checked-in `0001_init.sql`, runs the integration test and drops the
-temporary database even if the test command fails. It does not reset the
-normal `aegis_flow` development database.
+every checked-in migration in `db/migrations`, runs the integration test and
+drops the temporary database even if the test command fails. It does not reset
+the normal `aegis_flow` development database.
+
+`scripts/conformance-test.sh` does the same for the transition conformance
+suite, which needs a database no other test binary is writing to: those tests
+assert how many rows the global operations (`claim_activity`,
+`release_due_retries`, `recover_expired`) touched. See ADR-0002.
 
 Running ordinary `cargo test --workspace` without `AEGIS_TEST_DATABASE_URL`
 skips the live PostgreSQL integration test. For a meaningful storage check,
@@ -61,7 +67,6 @@ test alone as proof that the database adapter works.
 - Mapping snapshots into full in-memory domain entities
 - A live worker poll/execute loop or scheduler cadence
 - Cross-transaction idempotency for external effects
-- Storage-level reconciliation API for `Ambiguous` activities
 
 Those are separate design and validation tasks. In particular, an SQL claim
 committing is **not** proof that an external operation executed exactly once.

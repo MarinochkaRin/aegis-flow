@@ -24,12 +24,16 @@ All UUIDs line up with the public `flow-domain` newtypes. `attempt=0` in storage
 
 `aegis.release_due_retries()` changes due RetryWaiting rows to Pending. It is an operation for a future scheduler to invoke; this milestone has **no** running scheduler.
 
+`aegis.reconcile_activity(id, resolution, retry_delay)` (added in `0002`) is the only exit from `Ambiguous`. It accepts `ConfirmedSuccess`, `ConfirmedFailure` or `SafeToRetry`, transitions only from `Ambiguous`, and derives retry availability from `clock_timestamp()`. It takes no lease token: an `Ambiguous` activity has no owner, so there is nothing to fence. Concurrency is settled by the row lock plus the `state = 'Ambiguous'` predicate, so the first caller wins and the second gets `false`. A `false` result never means the external system was checked and found unchanged.
+
+Both tables also carry `BEFORE UPDATE OF state` triggers (added in `0002`) that reject any edge outside the transition table with SQLSTATE `P2003`, including edges attempted by a direct UPDATE rather than through these functions. See ADR-0002.
+
 ## Boundaries and unresolved work
 
 1. These SQL functions are a small executable contract for storage behavior, **not** a substitute for the next Rust `flow-storage-pg` adapter. Tests must eventually use real overlapping worker transactions to establish concurrency guarantees in practice.
 2. This version does not store Activity payloads, idempotency keys, executable code, error details, max attempts, exponential backoff, or workflow-stage orchestration. Each requires a deliberate schema/API design before real payment workloads are supported.
 3. `finish_activity` accepts a retryable result and a supplied timestamp; the future scheduler must enforce retry policy and attempt limits.
-4. `resolve_ambiguous` is deliberately absent here. It should require application-supplied reconciliation evidence with an auditable transition; neither lease expiry nor a simple timeout is proof of external failure.
+4. Reconciliation is implemented as of `0002` (`aegis.reconcile_activity`), but the *evidence* behind a resolution remains an application responsibility: neither lease expiry nor a simple timeout is proof of external failure. Who is allowed to reconcile, and how the evidence is recorded beyond the audit event, is still open.
 5. The events trigger rejects UPDATE/DELETE for ordinary use, but a production deployment also needs separate database ownership, least-privilege roles, migrations, and operational backup/recovery policies.
 6. SQL functions execute within the caller's transaction. Any claim transaction must be short and committed **before** any external work. Since DB time is sampled at statement execution, callers must not start work after an unbounded delay between claim and commit.
 7. `clock_timestamp()` is read once per SQL statement in each operation for deadline comparisons and changes; external services must not independently decide lease validity.
