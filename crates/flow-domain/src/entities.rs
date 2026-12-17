@@ -234,19 +234,6 @@ impl Activity {
         Ok(action)
     }
 
-    /// The scheduler calls this only after its *durable* backoff has elapsed.
-    /// This domain method cannot verify a persisted timer by itself.
-    pub fn scheduler_mark_ready(&mut self) -> Result<(), ActivityError> {
-        if !self.state.can_transition_to(ActivityState::Pending) {
-            return Err(ActivityError::InvalidTransition {
-                from: self.state,
-                to: ActivityState::Pending,
-            });
-        }
-        self.state = ActivityState::Pending;
-        Ok(())
-    }
-
     /// Only the application can provide evidence for a reconciliation result.
     pub fn resolve_ambiguous(
         &mut self,
@@ -384,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn retryable_failure_waits_for_scheduler() {
+    fn a_retryable_failure_waits_and_is_then_reclaimed_as_a_new_attempt() {
         let mut activity = activity();
         let current = lease();
         activity.claim(current, start()).unwrap();
@@ -392,8 +379,14 @@ mod tests {
             activity.finish(&current.token(), start(), ActivityOutcome::RetryableFailure),
             Ok(ActivityState::RetryWaiting)
         );
-        assert!(activity.claim(lease(), start()).is_err());
         assert_eq!(activity.attempt().unwrap().value(), 1);
+        assert_eq!(activity.active_lease(), None);
+
+        // `RetryWaiting -> Running` is legal, and *when* it may happen is a
+        // persisted `available_at` that this in-memory entity does not model.
+        // The attempt budget is likewise enforced by storage at claim time.
+        let retry = Lease::new(LeaseToken::new(), start(), Duration::from_secs(30)).unwrap();
+        assert_eq!(activity.claim(retry, start()).unwrap().value(), 2);
     }
 
     #[test]
@@ -490,7 +483,8 @@ mod tests {
         );
         assert_eq!(activity.state(), ActivityState::RetryWaiting);
         assert_eq!(activity.active_lease(), None);
-        activity.scheduler_mark_ready().unwrap();
+        // Claimed straight out of RetryWaiting: storage gates eligibility on
+        // `available_at`, not on a separate readiness transition.
         let next = Lease::new(LeaseToken::new(), recovered_at, Duration::from_secs(30)).unwrap();
         assert_eq!(activity.claim(next, recovered_at).unwrap().value(), 2);
     }
@@ -508,7 +502,8 @@ mod tests {
         );
         assert_eq!(activity.state(), ActivityState::Ambiguous);
         assert_eq!(activity.active_lease(), None);
-        assert!(activity.scheduler_mark_ready().is_err());
+        // An ambiguous activity is not work waiting to run; it needs evidence.
+        assert!(activity.claim(lease(), start()).is_err());
         activity
             .resolve_ambiguous(Reconciliation::SafeToRetry)
             .unwrap();
@@ -524,7 +519,6 @@ mod tests {
         activity
             .recover_expired(recovered_at, ExternalEffectPolicy::SafeToRetry)
             .unwrap();
-        activity.scheduler_mark_ready().unwrap();
         let current = Lease::new(LeaseToken::new(), recovered_at, Duration::from_secs(30)).unwrap();
         activity.claim(current, recovered_at).unwrap();
         assert_eq!(

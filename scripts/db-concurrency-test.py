@@ -62,6 +62,16 @@ def require(condition: bool, message: str) -> None:
         raise TestFailure(message)
 
 
+def finish_sql(activity_id: str, token: str) -> str:
+    """Since 0003 `finish_activity` returns the resulting state, or NULL when
+    the completion was rejected. NULL would render as a blank line that
+    `run_sql` strips, so it is coalesced into an explicit marker."""
+    return (
+        f"SELECT coalesce(aegis.finish_activity('{activity_id}', '{token}', 'Success'), "
+        "'rejected');"
+    )
+
+
 def one_value(db: str, sql: str) -> str:
     rows = run_sql(db, sql)
     require(len(rows) == 1, f"Expected 1 SQL row, got {rows!r} for: {sql}")
@@ -180,11 +190,16 @@ def parse_claim(lines: list[str], *, label: str, expected: int) -> list[tuple[st
     return claims
 
 
+# All fixtures in this test share one queue; the test owns its own database.
+QUEUE = "concurrency"
+LEASE_US = 5 * 60 * 1_000_000
+
+
 def claim_sql(worker: str, label: str) -> str:
     # Only fixed strings from this test are used in these SQL literals.
     return (
         f"SELECT '{label}|' || activity_id || '|' || lease_token "
-        f"FROM aegis.claim_activity('{worker}', INTERVAL '5 minutes');"
+        f"FROM aegis.claim_activity('{worker}', '{QUEUE}', {LEASE_US});"
     )
 
 
@@ -199,25 +214,32 @@ def assert_activity(db: str, aid: str, state: str, attempt: int, claims: int) ->
     require(rows == [f"{state}|{attempt}|{claims}"], f"Wrong final state for {aid}: {rows!r}")
 
 
-def prepare_workflow(db: str, activity_offsets_seconds: list[int]) -> list[str]:
+def prepare_workflow(db: str, activity_count: int) -> list[str]:
+    """Create one started workflow holding `activity_count` due activities.
+
+    Everything goes through the write path: since migration 0003 a direct
+    INSERT into workflows or activities is rejected by the creation guards.
+    Activities are enqueued in order with no delay, so `available_at` ascends
+    in creation order and claim ordering stays deterministic.
+    """
     wid = str(uuid.uuid4())
-    aids = [str(uuid.uuid4()) for _ in activity_offsets_seconds]
-    statements = [
-        f"INSERT INTO aegis.workflows(id, state) VALUES ('{wid}'::uuid, 'Running');"
-    ]
-    for aid, offset in zip(aids, activity_offsets_seconds):
+    aids = [str(uuid.uuid4()) for _ in range(activity_count)]
+    statements = [f"SELECT aegis.create_workflow('{wid}'::uuid);"]
+    for aid in aids:
         statements.append(
-            "INSERT INTO aegis.activities(id, workflow_id, effect_policy, available_at) "
-            f"VALUES ('{aid}'::uuid, '{wid}'::uuid, 'SafeToRetry', "
-            f"clock_timestamp() - INTERVAL '{offset} seconds');"
+            "SELECT activity_id FROM aegis.enqueue_activity("
+            f"'{aid}'::uuid, '{wid}'::uuid, 'concurrency.probe', '{QUEUE}', "
+            f"'{{}}'::jsonb, 'concurrency:{aid}', 'SafeToRetry', 3, 1000000, 60000000, "
+            "300000000);"
         )
+    statements.append(f"SELECT aegis.start_workflow('{wid}'::uuid);")
     run_sql(db, "BEGIN;\n" + "\n".join(statements) + "\nCOMMIT;")
     return aids
 
 
 def test_single_activity(db: str, a: Session, b: Session) -> None:
     """While A's claim is UNCOMMITTED, B must skip its locked row."""
-    (activity_id,) = prepare_workflow(db, [60])
+    (activity_id,) = prepare_workflow(db, 1)
     result = a.send("BEGIN;\n" + claim_sql("worker-a", "A1"))
     [(a_id, a_token)] = parse_claim(result, label="A1", expected=1)
     require(a_id == activity_id, f"A claimed wrong activity: {a_id}")
@@ -230,16 +252,12 @@ def test_single_activity(db: str, a: Session, b: Session) -> None:
     parse_claim(b.send(claim_sql("worker-b", "B1_POST")), label="B1_POST", expected=0)
 
     wrong_token = str(uuid.uuid4())
-    denied = one_value(
-        db,
-        f"SELECT aegis.finish_activity('{activity_id}', '{wrong_token}', 'Success');",
+    denied = one_value(db, finish_sql(activity_id, wrong_token))
+    require(denied == "rejected", f"Unowned completion unexpectedly succeeded: {denied}")
+    finished = one_value(db, finish_sql(activity_id, a_token))
+    require(
+        finished == "Succeeded", f"Owner could not finish its committed claim: {finished}"
     )
-    require(denied == "f", f"Unowned completion unexpectedly succeeded: {denied}")
-    finished = one_value(
-        db,
-        f"SELECT aegis.finish_activity('{activity_id}', '{a_token}', 'Success');",
-    )
-    require(finished == "t", f"Owner could not finish its committed claim: {finished}")
     assert_activity(db, activity_id, "Succeeded", 1, 1)
     print("PASS: uncommitted claim skips locked single row; no double-claim")
     print("PASS: committed lease excludes a second worker; wrong token rejected")
@@ -247,7 +265,7 @@ def test_single_activity(db: str, a: Session, b: Session) -> None:
 
 def test_two_activities(db: str, a: Session, b: Session) -> None:
     """With two due rows, B can make progress while A holds the first lock."""
-    older_id, newer_id = prepare_workflow(db, [120, 60])
+    older_id, newer_id = prepare_workflow(db, 2)
     result = a.send("BEGIN;\n" + claim_sql("worker-a", "A2"))
     [(a_id, a_token)] = parse_claim(result, label="A2", expected=1)
     require(a_id == older_id, f"A did not claim the first due activity: {a_id}")
@@ -261,11 +279,51 @@ def test_two_activities(db: str, a: Session, b: Session) -> None:
     parse_claim(b.send(claim_sql("worker-b", "B2_POST")), label="B2_POST", expected=0)
 
     for aid, token in ((a_id, a_token), (b_id, b_token)):
-        ok = one_value(db, f"SELECT aegis.finish_activity('{aid}', '{token}', 'Success');")
-        require(ok == "t", f"Finishing {aid} failed: {ok}")
+        ok = one_value(db, finish_sql(aid, token))
+        require(ok == "Succeeded", f"Finishing {aid} failed: {ok}")
         assert_activity(db, aid, "Succeeded", 1, 1)
     print("PASS: two live sessions claim separate rows while their transactions overlap")
     print("PASS: exactly one claim event per activity and no extra claims")
+
+
+def test_completion_excludes_concurrent_claims(db: str, a: Session, b: Session) -> None:
+    """`complete_workflow` must not race a claim.
+
+    Counting unfinished activities without locking them would leave a window in
+    which a worker claims one just after the count and just before the
+    workflow's state changes, producing a Completed workflow with a Running
+    activity. The function locks the rows instead, and `claim_activity` uses
+    SKIP LOCKED, so a concurrent claim finds nothing rather than slipping in.
+    """
+    wid = str(uuid.uuid4())
+    aid = str(uuid.uuid4())
+    run_sql(
+        db,
+        "BEGIN;\n"
+        f"SELECT aegis.create_workflow('{wid}'::uuid);\n"
+        "SELECT activity_id FROM aegis.enqueue_activity("
+        f"'{aid}'::uuid, '{wid}'::uuid, 'concurrency.probe', '{QUEUE}', "
+        f"'{{}}'::jsonb, 'concurrency-completion:{aid}', 'SafeToRetry', 3, 1000000, "
+        "60000000, 300000000);\n"
+        f"SELECT aegis.start_workflow('{wid}'::uuid);\nCOMMIT;",
+    )
+
+    # A holds the completion's row locks without committing.
+    a.send(f"BEGIN;\nSELECT aegis.complete_workflow('{wid}'::uuid, 'Completed');")
+    parse_claim(b.send(claim_sql("worker-b", "C1")), label="C1", expected=0)
+    a.send("COMMIT;")
+
+    # The activity is still Pending, and the workflow refused to complete.
+    rows = run_sql(
+        db,
+        f"SELECT w.state || '|' || a.state FROM aegis.workflows w "
+        f"JOIN aegis.activities a ON a.workflow_id = w.id WHERE w.id = '{wid}'::uuid;",
+    )
+    require(
+        rows == ["Running|Pending"],
+        f"Completion must have been refused with work outstanding: {rows!r}",
+    )
+    print("PASS: completion locks outstanding work; a concurrent claim is excluded")
 
 
 def main() -> int:
@@ -299,6 +357,7 @@ def main() -> int:
         b.send("SET lock_timeout = '1500ms'; SET statement_timeout = '3s';")
         test_single_activity(database, a, b)
         test_two_activities(database, a, b)
+        test_completion_excludes_concurrent_claims(database, a, b)
         print("ALL CONCURRENCY TESTS PASSED")
         return 0
     except Exception as exc:

@@ -40,11 +40,11 @@ fn ambiguous_expiry_cannot_be_retried_without_reconciliation() {
         Ok(ExpiredLeaseAction::MarkAmbiguous)
     );
     assert_eq!(activity.state(), ActivityState::Ambiguous);
-    assert!(activity.scheduler_mark_ready().is_err());
+    // Ambiguous work is not claimable: it needs evidence, not another attempt.
+    assert!(activity.claim(new_lease(), start()).is_err());
     activity
         .resolve_ambiguous(Reconciliation::SafeToRetry)
         .unwrap();
-    activity.scheduler_mark_ready().unwrap();
     let retry_at = start() + Duration::from_secs(20);
     let retry_lease = Lease::new(LeaseToken::new(), retry_at, Duration::from_secs(20)).unwrap();
     assert_eq!(activity.claim(retry_lease, retry_at).unwrap().value(), 2);
