@@ -219,6 +219,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "flow-domain",
+ "serial_test",
  "thiserror",
  "tokio",
  "tokio-postgres",
