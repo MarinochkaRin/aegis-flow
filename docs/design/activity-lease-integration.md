@@ -10,7 +10,7 @@ The earlier domain model stored only `LeaseToken` in `Activity`, while a separat
 - `heartbeat(token, now, duration)` renews only a running activity's current lease. An invalid heartbeat leaves the deadline unchanged.
 - `finish(token, now, outcome)` checks both token and expiry, then changes state. An expired or stale worker cannot change the in-memory activity state.
 - `recover_expired(now, policy)` operates only on an expired, running activity. Retry-safe work enters `RetryWaiting`; work with uncertain external effects enters `Ambiguous`. In both cases, the old lease is cleared.
-- `scheduler_mark_ready()` models the transition from `RetryWaiting` to `Pending`. Only the **future durable scheduler** is supposed to call it after an actual backoff. The domain object does not verify database timers.
+- A `RetryWaiting` activity is claimed directly once `available_at` has passed; migration `0003` removed the sweeper that used to move it back to `Pending`, and with it `scheduler_mark_ready()`. Eligibility is a persisted timestamp, not a separate readiness transition.
 - `resolve_ambiguous()` remains the explicit application-driven reconciliation decision. The method itself cannot prove external results.
 
 The API intentionally changes from `claim(LeaseToken)` to `claim(Lease, now)` and from `finish(&LeaseToken, outcome)` to `finish(&LeaseToken, now, outcome)`. Call sites in the old entity tests were updated accordingly.

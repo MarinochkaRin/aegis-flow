@@ -21,27 +21,38 @@
 //! exactly such updates on Running rows. Both triggers therefore fire only on an
 //! actual state change.
 //!
+//! State labels come from the adapter's own mapping rather than from literals
+//! here, so a test cannot pass by agreeing with itself about a spelling the
+//! adapter gets wrong.
+//!
 //! Requires AEGIS_TEST_DATABASE_URL pointing at a fresh disposable database
 //! initialized from db/migrations. Run via scripts/conformance-test.sh.
 
-use std::{env, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    env,
+    time::Duration,
+};
 
 use flow_domain::{
-    ActivityId, ActivityOutcome, ActivityState, LeaseToken, Reconciliation, WorkflowId,
-    WorkflowState,
+    ActivityFailure, ActivityId, ActivityOutcome, ActivityState, Attempt, ExternalEffectPolicy,
+    LeaseToken, Reconciliation, RetryPolicy, WorkflowId, WorkflowState,
 };
-use flow_storage_pg::{PgStorage, StorageError};
-use serial_test::serial;
+use flow_storage_pg::{
+    ActivityCompletion, ActivitySpec, PgStorage, ReconciliationOutcome, activity_state_from_label,
+    activity_state_label, workflow_state_label,
+};
+use serde_json::json;
 use tokio_postgres::{Client, NoTls, error::SqlState};
 
 /// SQLSTATE raised by the transition guards in 0002.
 const ILLEGAL_TRANSITION: &str = "P2003";
 
 const LEASE: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Retry delay used for fixtures that must *not* be picked up by the global
-/// `release_due_retries` sweep. Only the cell that tests the sweep makes a row
-/// due, so an assertion on the released count stays meaningful.
+/// Retry delay used for fixtures that must *not* become claimable again. Only a
+/// cell that deliberately wants a due retry asks for a short one.
 const PARKED: Duration = Duration::from_secs(3600);
 
 /// Every legal activity edge, with the one storage operation that performs it.
@@ -54,6 +65,12 @@ const PARKED: Duration = Duration::from_secs(3600);
 const OPERATIONS: &[(ActivityState, ActivityState, Operation)] = &[
     (
         ActivityState::Pending,
+        ActivityState::Running,
+        Operation::Claim,
+    ),
+    // Since 0003 a due retry is claimed directly; there is no sweeper step.
+    (
+        ActivityState::RetryWaiting,
         ActivityState::Running,
         Operation::Claim,
     ),
@@ -78,11 +95,6 @@ const OPERATIONS: &[(ActivityState, ActivityState, Operation)] = &[
         Operation::Finish(ActivityOutcome::Ambiguous),
     ),
     (
-        ActivityState::RetryWaiting,
-        ActivityState::Pending,
-        Operation::ReleaseDueRetries,
-    ),
-    (
         ActivityState::Ambiguous,
         ActivityState::Succeeded,
         Operation::Reconcile(Reconciliation::ConfirmedSuccess),
@@ -104,44 +116,94 @@ enum Operation {
     Claim,
     Finish(ActivityOutcome),
     Reconcile(Reconciliation),
-    ReleaseDueRetries,
 }
 
-/// The SQL spelling of each state. An exhaustive match keeps a newly added
-/// variant from silently escaping the conformance matrix.
-fn activity_label(state: ActivityState) -> &'static str {
-    match state {
-        ActivityState::Pending => "Pending",
-        ActivityState::Running => "Running",
-        ActivityState::RetryWaiting => "RetryWaiting",
-        ActivityState::Succeeded => "Succeeded",
-        ActivityState::Failed => "Failed",
-        ActivityState::Ambiguous => "Ambiguous",
+/// Shortest route of legal edges from `Created` to `target`, derived from the
+/// transition table itself rather than hand-written.
+///
+/// A workflow is born in `Created` since 0003, and not every state is one edge
+/// away -- `Waiting` is reachable only through `Running`. Deriving the route
+/// keeps the staging honest (only legal edges are ever used) and means a new
+/// state needs no new staging code.
+fn staging_route(target: WorkflowState) -> Vec<WorkflowState> {
+    let mut predecessor: HashMap<WorkflowState, WorkflowState> = HashMap::new();
+    let mut frontier = VecDeque::from([WorkflowState::Created]);
+    while let Some(current) = frontier.pop_front() {
+        if current == target {
+            break;
+        }
+        for next in WorkflowState::ALL {
+            if current.can_transition_to(next)
+                && next != WorkflowState::Created
+                && !predecessor.contains_key(&next)
+            {
+                predecessor.insert(next, current);
+                frontier.push_back(next);
+            }
+        }
+    }
+
+    let mut route = Vec::new();
+    let mut step = target;
+    while step != WorkflowState::Created {
+        route.push(step);
+        step = *predecessor
+            .get(&step)
+            .unwrap_or_else(|| panic!("{target:?} is unreachable from Created"));
+    }
+    route.reverse();
+    route
+}
+
+fn failure() -> ActivityFailure {
+    ActivityFailure::new("conformance.failure", "deliberate").expect("valid failure")
+}
+
+fn completion_for(outcome: ActivityOutcome, retry_delay: Duration) -> ActivityCompletion {
+    match outcome {
+        ActivityOutcome::Success => ActivityCompletion::Success {
+            result: Some(json!({"conformance": true})),
+        },
+        ActivityOutcome::RetryableFailure => ActivityCompletion::RetryableFailure {
+            error: failure(),
+            retry_delay: Some(retry_delay),
+        },
+        ActivityOutcome::PermanentFailure => {
+            ActivityCompletion::PermanentFailure { error: failure() }
+        }
+        ActivityOutcome::Ambiguous => ActivityCompletion::Ambiguous { error: failure() },
     }
 }
 
-fn workflow_label(state: WorkflowState) -> &'static str {
-    match state {
-        WorkflowState::Created => "Created",
-        WorkflowState::Running => "Running",
-        WorkflowState::Waiting => "Waiting",
-        WorkflowState::Completed => "Completed",
-        WorkflowState::Failed => "Failed",
-        WorkflowState::Cancelled => "Cancelled",
+fn reconciliation_for(resolution: Reconciliation) -> ReconciliationOutcome {
+    match resolution {
+        Reconciliation::ConfirmedSuccess => ReconciliationOutcome::ConfirmedSuccess {
+            result: Some(json!({"reconciled": true})),
+        },
+        Reconciliation::ConfirmedFailure => {
+            ReconciliationOutcome::ConfirmedFailure { error: failure() }
+        }
+        Reconciliation::SafeToRetry => ReconciliationOutcome::SafeToRetry {
+            error: Some(failure()),
+            retry_delay: PARKED,
+        },
     }
 }
 
 struct Ctx {
-    /// Direct connection used for fixtures, probes and assertions.
+    /// Direct connection used for probes and assertions.
     client: Client,
     /// The typed adapter under test.
     storage: PgStorage,
+    /// Queue owned by one test, so concurrent tests cannot claim each other's
+    /// work and `serial_test` is no longer needed.
+    queue: String,
 }
 
 impl Ctx {
     /// Returns None when the integration database is not configured, so that
     /// `cargo test --workspace` stays green without Docker.
-    async fn connect() -> Option<Self> {
+    async fn connect(queue: &str) -> Option<Self> {
         let Ok(dsn) = env::var("AEGIS_TEST_DATABASE_URL") else {
             eprintln!("SKIP: run scripts/conformance-test.sh to execute the conformance tests");
             return None;
@@ -149,27 +211,46 @@ impl Ctx {
         Some(Self {
             client: connect(&dsn).await,
             storage: PgStorage::new(connect(&dsn).await),
+            queue: queue.to_owned(),
         })
     }
 
-    async fn insert_activity(&self, effect_policy: &str) -> ActivityId {
+    /// Creates one activity through the write path. Nothing here inserts rows
+    /// directly, so a fixture can only ever be something the engine can build.
+    async fn enqueue(&self, effect_policy: ExternalEffectPolicy) -> ActivityId {
         let workflow = WorkflowId::new();
         let activity = ActivityId::new();
-        self.client
-            .execute(
-                "INSERT INTO aegis.workflows(id, state) VALUES ($1, 'Running')",
-                &[&workflow.as_uuid()],
+        assert!(
+            self.storage
+                .create_workflow(workflow)
+                .await
+                .expect("create workflow")
+        );
+        self.storage
+            .enqueue_activity(
+                workflow,
+                &ActivitySpec {
+                    activity_id: activity,
+                    activity_type: "conformance.probe".to_owned(),
+                    queue: self.queue.clone(),
+                    input: json!({"probe": true}),
+                    idempotency_key: format!("conformance:{activity}"),
+                    effect_policy,
+                    // Five attempts so a fixture can always afford one retry.
+                    retry_policy: RetryPolicy::new(5, Duration::from_secs(1), PARKED)
+                        .expect("valid policy"),
+                    execution_timeout: TIMEOUT,
+                    delay: Duration::ZERO,
+                },
             )
             .await
-            .expect("insert workflow fixture");
-        self.client
-            .execute(
-                "INSERT INTO aegis.activities(id, workflow_id, effect_policy) \
-                 VALUES ($1, $2, $3)",
-                &[&activity.as_uuid(), &workflow.as_uuid(), &effect_policy],
-            )
-            .await
-            .expect("insert activity fixture");
+            .expect("enqueue activity");
+        assert!(
+            self.storage
+                .start_workflow(workflow)
+                .await
+                .expect("start workflow")
+        );
         activity
     }
 
@@ -184,9 +265,7 @@ impl Ctx {
             .expect("read activity state")
             .get("state");
 
-        ActivityState::ALL
-            .into_iter()
-            .find(|state| activity_label(*state) == label)
+        activity_state_from_label(&label)
             .unwrap_or_else(|| panic!("database returned unknown activity state: {label}"))
     }
 
@@ -202,33 +281,37 @@ impl Ctx {
         LeaseToken::from_uuid(row.get("lease_token"))
     }
 
+    async fn claim(&self, expected: ActivityId) -> LeaseToken {
+        let claim = self
+            .storage
+            .claim_activity("conformance-worker", &self.queue, LEASE)
+            .await
+            .expect("claim")
+            .expect("a due activity must be claimable");
+        assert_eq!(
+            claim.activity_id, expected,
+            "claimed a foreign activity: queue {} is not isolated",
+            self.queue
+        );
+        claim.lease_token
+    }
+
     async fn fixture_in(&self, state: ActivityState) -> ActivityId {
         self.fixture_in_with_retry_delay(state, PARKED).await
     }
 
-    /// Builds an activity in `state` using only real storage operations, so a
-    /// fixture can never reach a state the production path cannot produce.
+    /// Builds an activity in `state` using only real storage operations.
     async fn fixture_in_with_retry_delay(
         &self,
         state: ActivityState,
         retry_delay: Duration,
     ) -> ActivityId {
-        let activity = self.insert_activity("SafeToRetry").await;
+        let activity = self.enqueue(ExternalEffectPolicy::SafeToRetry).await;
         if state == ActivityState::Pending {
             return activity;
         }
 
-        let claim = self
-            .storage
-            .claim_activity("conformance-fixture", LEASE)
-            .await
-            .expect("claim fixture")
-            .expect("a due activity must be claimable");
-        assert_eq!(
-            claim.activity_id, activity,
-            "fixture claimed a foreign activity: the test database is not isolated"
-        );
-
+        let lease = self.claim(activity).await;
         let outcome = match state {
             ActivityState::Running => {
                 assert_eq!(self.state_of(activity).await, state);
@@ -240,15 +323,14 @@ impl Ctx {
             ActivityState::RetryWaiting => ActivityOutcome::RetryableFailure,
             ActivityState::Pending => unreachable!("handled above"),
         };
-        let retry_delay = (outcome == ActivityOutcome::RetryableFailure).then_some(retry_delay);
-        assert!(
+        assert_eq!(
             self.storage
-                .finish_activity_after(activity, claim.lease_token, outcome, retry_delay)
+                .finish_activity(activity, lease, &completion_for(outcome, retry_delay))
                 .await
                 .expect("finish fixture"),
+            Some(state),
             "the fixture's own lease must be accepted"
         );
-        assert_eq!(self.state_of(activity).await, state);
         activity
     }
 
@@ -262,43 +344,39 @@ impl Ctx {
         let sql = if to == ActivityState::Running {
             "UPDATE aegis.activities SET state = $2, worker_id = 'conformance-probe', \
              lease_token = gen_random_uuid(), \
-             lease_until = clock_timestamp() + INTERVAL '60 seconds' WHERE id = $1"
+             lease_until = clock_timestamp() + INTERVAL '60 seconds', \
+             execution_deadline = clock_timestamp() + INTERVAL '300 seconds' WHERE id = $1"
         } else {
+            // `result_only_when_succeeded` would otherwise mask the guard for a
+            // probe leaving Succeeded.
             "UPDATE aegis.activities SET state = $2, worker_id = NULL, \
-             lease_token = NULL, lease_until = NULL WHERE id = $1"
+             lease_token = NULL, lease_until = NULL, execution_deadline = NULL, \
+             result = NULL WHERE id = $1"
         };
         match self
             .client
-            .execute(sql, &[&activity.as_uuid(), &activity_label(to)])
+            .execute(sql, &[&activity.as_uuid(), &activity_state_label(to)])
             .await
         {
             Ok(rows) => {
                 assert_eq!(rows, 1, "probe must address exactly one activity");
                 Ok(())
             }
-            Err(error) => {
-                let code = error
-                    .code()
-                    .map(SqlState::code)
-                    .unwrap_or("<no SQLSTATE>")
-                    .to_owned();
-                Err(code)
-            }
+            Err(error) => Err(error
+                .code()
+                .map(SqlState::code)
+                .unwrap_or("<no SQLSTATE>")
+                .to_owned()),
         }
     }
 
-    /// Walks an activity to `Failed` along legal edges only.
-    ///
-    /// Every fixture is retired so that no Pending or due-RetryWaiting row
-    /// survives its test. `claim_activity` and `release_due_retries` are global
-    /// operations, and leftovers would make a later cell claim a foreign row.
+    /// Walks an activity to `Failed` along legal edges only, so no fixture is
+    /// left claimable in this test's queue after its cell finishes.
     async fn retire(&self, activity: ActivityId) {
         loop {
             let next = match self.state_of(activity).await {
-                ActivityState::Pending => ActivityState::Running,
-                ActivityState::Running => ActivityState::Failed,
-                ActivityState::RetryWaiting => ActivityState::Pending,
-                ActivityState::Ambiguous => ActivityState::Failed,
+                ActivityState::Pending | ActivityState::RetryWaiting => ActivityState::Running,
+                ActivityState::Running | ActivityState::Ambiguous => ActivityState::Failed,
                 ActivityState::Succeeded | ActivityState::Failed => return,
             };
             self.probe(activity, next)
@@ -320,9 +398,8 @@ async fn connect(dsn: &str) -> Client {
 
 /// The full off-diagonal activity matrix: 6 x 6 - 6 = 30 probed edges.
 #[tokio::test]
-#[serial]
 async fn postgres_enforces_the_activity_transition_table() {
-    let Some(ctx) = Ctx::connect().await else {
+    let Some(ctx) = Ctx::connect("conformance-activity-matrix").await else {
         return;
     };
 
@@ -363,9 +440,8 @@ async fn postgres_enforces_the_activity_transition_table() {
 
 /// Workflows carry no lease invariants, so every cell can be probed directly.
 #[tokio::test]
-#[serial]
 async fn postgres_enforces_the_workflow_transition_table() {
-    let Some(ctx) = Ctx::connect().await else {
+    let Some(ctx) = Ctx::connect("conformance-workflow-matrix").await else {
         return;
     };
 
@@ -375,20 +451,27 @@ async fn postgres_enforces_the_workflow_transition_table() {
             if from == to {
                 continue;
             }
+            // Creation is an operation since 0003, so a workflow starts in
+            // Created and is staged into `from` with a direct UPDATE.
             let workflow = WorkflowId::new();
-            ctx.client
-                .execute(
-                    "INSERT INTO aegis.workflows(id, state) VALUES ($1, $2)",
-                    &[&workflow.as_uuid(), &workflow_label(from)],
-                )
-                .await
-                .expect("insert workflow fixture");
+            assert!(ctx.storage.create_workflow(workflow).await.expect("create"));
+            for step in staging_route(from) {
+                ctx.client
+                    .execute(
+                        "UPDATE aegis.workflows SET state = $2 WHERE id = $1",
+                        &[&workflow.as_uuid(), &workflow_state_label(step)],
+                    )
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("could not stage a {from:?} workflow via {step:?}: {error}")
+                    });
+            }
 
             let outcome = ctx
                 .client
                 .execute(
                     "UPDATE aegis.workflows SET state = $2 WHERE id = $1",
-                    &[&workflow.as_uuid(), &workflow_label(to)],
+                    &[&workflow.as_uuid(), &workflow_state_label(to)],
                 )
                 .await;
 
@@ -418,7 +501,6 @@ async fn postgres_enforces_the_workflow_transition_table() {
 /// A guard that only *rejects* is not enough: every legal edge must also be
 /// reachable through a real operation, and none may be missing an operation.
 #[tokio::test]
-#[serial]
 async fn every_legal_activity_edge_has_a_storage_operation() {
     let legal: Vec<(ActivityState, ActivityState)> = ActivityState::ALL
         .into_iter()
@@ -448,67 +530,40 @@ async fn every_legal_activity_edge_has_a_storage_operation() {
     }
     assert_eq!(OPERATIONS.len(), legal.len());
 
-    let Some(ctx) = Ctx::connect().await else {
+    let Some(ctx) = Ctx::connect("conformance-operations").await else {
         return;
     };
 
     for (from, to, operation) in OPERATIONS {
-        // Only the sweep cell needs a due retry; see PARKED.
-        let fixture_delay = match operation {
-            Operation::ReleaseDueRetries => Duration::ZERO,
+        // A claim out of RetryWaiting needs the retry to actually be due.
+        let fixture_delay = match (from, operation) {
+            (ActivityState::RetryWaiting, Operation::Claim) => Duration::ZERO,
             _ => PARKED,
         };
         let activity = ctx.fixture_in_with_retry_delay(*from, fixture_delay).await;
+
         match operation {
             Operation::Claim => {
-                let claim = ctx
-                    .storage
-                    .claim_activity("conformance-operation", LEASE)
-                    .await
-                    .expect("claim")
-                    .expect("a due activity must be claimable");
-                assert_eq!(claim.activity_id, activity, "claimed a foreign activity");
+                ctx.claim(activity).await;
             }
             Operation::Finish(outcome) => {
-                let claim = ctx
-                    .storage
-                    .claim_activity("conformance-operation", LEASE)
-                    .await
-                    .expect("claim before finishing");
-                // The fixture is already Running and holds the only live lease,
-                // so nothing in the database may be claimable right now.
-                assert!(claim.is_none(), "a Running fixture must not be claimable");
                 let lease = ctx.lease_token_of(activity).await;
-                let retry_delay =
-                    (*outcome == ActivityOutcome::RetryableFailure).then_some(Duration::ZERO);
-                assert!(
+                assert_eq!(
                     ctx.storage
-                        .finish_activity_after(activity, lease, *outcome, retry_delay)
+                        .finish_activity(activity, lease, &completion_for(*outcome, PARKED))
                         .await
                         .expect("finish"),
+                    Some(*to),
                     "the live lease must be accepted for {outcome:?}"
                 );
             }
             Operation::Reconcile(resolution) => {
-                let retry_delay =
-                    matches!(resolution, Reconciliation::SafeToRetry).then_some(Duration::ZERO);
                 assert!(
                     ctx.storage
-                        .reconcile_activity(activity, *resolution, retry_delay)
+                        .reconcile_activity(activity, &reconciliation_for(*resolution))
                         .await
                         .expect("reconcile"),
                     "an Ambiguous activity must accept {resolution:?}"
-                );
-            }
-            Operation::ReleaseDueRetries => {
-                let released = ctx
-                    .storage
-                    .release_due_retries()
-                    .await
-                    .expect("release due retries");
-                assert_eq!(
-                    released, 1,
-                    "exactly the fixture must be due: the test database is not isolated"
                 );
             }
         }
@@ -522,23 +577,103 @@ async fn every_legal_activity_edge_has_a_storage_operation() {
     }
 }
 
-/// The path that was unreachable before 0002: recovery parks an activity whose
-/// external effect cannot be replayed, and reconciliation releases it.
+/// The attempt budget is enforced by PostgreSQL at claim time, and that
+/// boundary must be the same one `RetryPolicy::next_delay` reports in Rust.
 #[tokio::test]
-#[serial]
-async fn reconciliation_resolves_an_activity_recovered_as_ambiguous() {
-    let Some(ctx) = Ctx::connect().await else {
+async fn the_attempt_budget_boundary_matches_the_domain_policy() {
+    let Some(ctx) = Ctx::connect("conformance-budget").await else {
         return;
     };
 
-    let activity = ctx.insert_activity("RequiresReconciliation").await;
-    let claim = ctx
-        .storage
-        .claim_activity("conformance-recovery", LEASE)
+    let policy = RetryPolicy::new(2, Duration::from_millis(1), Duration::from_millis(1))
+        .expect("valid policy");
+    let workflow = WorkflowId::new();
+    let activity = ActivityId::new();
+    assert!(ctx.storage.create_workflow(workflow).await.expect("create"));
+    ctx.storage
+        .enqueue_activity(
+            workflow,
+            &ActivitySpec {
+                activity_id: activity,
+                activity_type: "conformance.budget".to_owned(),
+                queue: ctx.queue.clone(),
+                input: json!({}),
+                idempotency_key: format!("conformance-budget:{activity}"),
+                effect_policy: ExternalEffectPolicy::SafeToRetry,
+                retry_policy: policy,
+                execution_timeout: TIMEOUT,
+                delay: Duration::ZERO,
+            },
+        )
         .await
-        .expect("claim")
-        .expect("a due activity must be claimable");
-    assert_eq!(claim.activity_id, activity);
+        .expect("enqueue");
+    assert!(ctx.storage.start_workflow(workflow).await.expect("start"));
+
+    // Attempt 1: the domain says a retry is allowed, so the engine must park it.
+    let lease = ctx.claim(activity).await;
+    let delay = policy
+        .next_delay(Attempt::new(1).unwrap())
+        .expect("attempt 1 of 2 may retry");
+    assert_eq!(
+        ctx.storage
+            .finish_activity(
+                activity,
+                lease,
+                &ActivityCompletion::RetryableFailure {
+                    error: failure(),
+                    retry_delay: Some(delay),
+                }
+            )
+            .await
+            .expect("finish attempt 1"),
+        Some(ActivityState::RetryWaiting)
+    );
+
+    // Attempt 2: the domain says the budget is spent, and so must the engine.
+    let lease = ctx.claim(activity).await;
+    assert_eq!(
+        policy.next_delay(Attempt::new(2).unwrap()),
+        None,
+        "the domain must consider a 2-attempt budget spent after attempt 2"
+    );
+    assert_eq!(
+        ctx.storage
+            .finish_activity(
+                activity,
+                lease,
+                &ActivityCompletion::RetryableFailure {
+                    error: failure(),
+                    retry_delay: None,
+                }
+            )
+            .await
+            .expect("finish attempt 2"),
+        Some(ActivityState::Failed),
+        "an exhausted retryable failure must fail permanently"
+    );
+
+    assert!(
+        ctx.storage
+            .claim_activity("conformance-worker", &ctx.queue, LEASE)
+            .await
+            .expect("claim after exhaustion")
+            .is_none(),
+        "an activity with no attempts left must never be claimed again"
+    );
+}
+
+/// The path that was unreachable before 0002, now carrying the data a
+/// reconciler needs in order to interrogate the external system.
+#[tokio::test]
+async fn reconciliation_resolves_an_activity_recovered_as_ambiguous() {
+    let Some(ctx) = Ctx::connect("conformance-recovery").await else {
+        return;
+    };
+
+    let activity = ctx
+        .enqueue(ExternalEffectPolicy::RequiresReconciliation)
+        .await;
+    let lease = ctx.claim(activity).await;
 
     // Simulate a dead worker. This changes no state, so the transition guard
     // does not fire; db/tests/smoke.sql uses the same technique.
@@ -552,29 +687,62 @@ async fn reconciliation_resolves_an_activity_recovered_as_ambiguous() {
         .expect("expire the lease");
     assert_eq!(
         ctx.storage
-            .recover_expired(Duration::ZERO)
+            .recover_expired(Duration::ZERO, Some(&ctx.queue))
             .await
             .expect("recover"),
         1
     );
     assert_eq!(ctx.state_of(activity).await, ActivityState::Ambiguous);
 
+    // Everything a reconciler needs to ask "did the effect with this key
+    // happen?" survives into the Ambiguous state.
+    let row = ctx
+        .client
+        .query_one(
+            "SELECT activity_type, queue, input, idempotency_key, attempt, error \
+             FROM aegis.activities WHERE id = $1",
+            &[&activity.as_uuid()],
+        )
+        .await
+        .expect("read ambiguous activity");
+    assert_eq!(row.get::<_, String>("activity_type"), "conformance.probe");
+    assert_eq!(row.get::<_, String>("queue"), ctx.queue);
+    assert_eq!(
+        row.get::<_, serde_json::Value>("input"),
+        json!({"probe": true})
+    );
+    assert_eq!(
+        row.get::<_, String>("idempotency_key"),
+        format!("conformance:{activity}")
+    );
+    assert_eq!(row.get::<_, i64>("attempt"), 1);
+    assert_eq!(
+        row.get::<_, serde_json::Value>("error")["kind"],
+        json!("engine.lease_expired")
+    );
+
     // The worker that lost the lease still cannot finish the activity.
-    assert!(
-        !ctx.storage
-            .finish_activity_after(activity, claim.lease_token, ActivityOutcome::Success, None)
+    assert_eq!(
+        ctx.storage
+            .finish_activity(
+                activity,
+                lease,
+                &ActivityCompletion::Success { result: None }
+            )
             .await
             .expect("stale finish"),
+        None,
         "a recovered activity must not accept its previous lease"
     );
 
-    // Reconciliation schedules the retry on database time.
+    // Reconciliation records the evidence it established.
     assert!(
         ctx.storage
             .reconcile_activity(
                 activity,
-                Reconciliation::SafeToRetry,
-                Some(Duration::from_secs(300)),
+                &ReconciliationOutcome::ConfirmedSuccess {
+                    result: Some(json!({"txid": "abc"})),
+                }
             )
             .await
             .expect("reconcile")
@@ -582,34 +750,40 @@ async fn reconciliation_resolves_an_activity_recovered_as_ambiguous() {
     let row = ctx
         .client
         .query_one(
-            "SELECT state, attempt, \
-                    (worker_id IS NULL AND lease_token IS NULL AND lease_until IS NULL) \
-                        AS ownership_cleared, \
-                    available_at > clock_timestamp() AS parked \
+            "SELECT state, attempt, result, error, \
+                    (worker_id IS NULL AND lease_token IS NULL AND lease_until IS NULL \
+                     AND execution_deadline IS NULL) AS ownership_cleared \
              FROM aegis.activities WHERE id = $1",
             &[&activity.as_uuid()],
         )
         .await
         .expect("read reconciled activity");
-    assert_eq!(row.get::<_, String>("state"), "RetryWaiting");
+    assert_eq!(row.get::<_, String>("state"), "Succeeded");
     assert_eq!(
         row.get::<_, i64>("attempt"),
         1,
         "reconciliation is not an attempt"
     );
+    assert_eq!(
+        row.get::<_, Option<serde_json::Value>>("result"),
+        Some(json!({"txid": "abc"}))
+    );
+    assert!(
+        row.get::<_, Option<serde_json::Value>>("error").is_none(),
+        "a confirmed success must not keep the ambiguity error"
+    );
     assert!(
         row.get::<_, bool>("ownership_cleared"),
         "reconciliation must leave no lease ownership behind"
-    );
-    assert!(
-        row.get::<_, bool>("parked"),
-        "the retry delay must be applied"
     );
 
     // A second reconciliation of the same activity changes nothing.
     assert!(
         !ctx.storage
-            .reconcile_activity(activity, Reconciliation::ConfirmedSuccess, None)
+            .reconcile_activity(
+                activity,
+                &ReconciliationOutcome::ConfirmedFailure { error: failure() }
+            )
             .await
             .expect("second reconcile"),
         "only the first reconciliation may win"
@@ -626,16 +800,12 @@ async fn reconciliation_resolves_an_activity_recovered_as_ambiguous() {
         .expect("read audit events")
         .get(0);
     assert_eq!(audit, 1, "reconciliation must be audited exactly once");
-
-    ctx.retire(activity).await;
 }
 
-/// Reconciliation is refused for anything that is not Ambiguous, and the typed
-/// API refuses retry arguments that do not match the resolution.
+/// Reconciliation is refused for anything that is not Ambiguous.
 #[tokio::test]
-#[serial]
 async fn reconciliation_is_rejected_outside_the_ambiguous_state() {
-    let Some(ctx) = Ctx::connect().await else {
+    let Some(ctx) = Ctx::connect("conformance-reconcile-guard").await else {
         return;
     };
 
@@ -646,7 +816,10 @@ async fn reconciliation_is_rejected_outside_the_ambiguous_state() {
         let activity = ctx.fixture_in(state).await;
         assert!(
             !ctx.storage
-                .reconcile_activity(activity, Reconciliation::ConfirmedSuccess, None)
+                .reconcile_activity(
+                    activity,
+                    &ReconciliationOutcome::ConfirmedSuccess { result: None }
+                )
                 .await
                 .expect("reconcile a non-ambiguous activity"),
             "{state:?} must not be reconcilable"
@@ -657,35 +830,20 @@ async fn reconciliation_is_rejected_outside_the_ambiguous_state() {
 
     assert!(
         !ctx.storage
-            .reconcile_activity(ActivityId::new(), Reconciliation::ConfirmedFailure, None)
+            .reconcile_activity(
+                ActivityId::new(),
+                &ReconciliationOutcome::ConfirmedFailure { error: failure() }
+            )
             .await
             .expect("reconcile an unknown activity"),
         "an unknown activity must not report a successful reconciliation"
     );
 
-    // Argument rules are enforced before the statement reaches PostgreSQL.
-    assert!(matches!(
-        ctx.storage
-            .reconcile_activity(ActivityId::new(), Reconciliation::SafeToRetry, None)
-            .await,
-        Err(StorageError::MissingRetryTimestamp)
-    ));
-    assert!(matches!(
-        ctx.storage
-            .reconcile_activity(
-                ActivityId::new(),
-                Reconciliation::ConfirmedSuccess,
-                Some(Duration::from_secs(1)),
-            )
-            .await,
-        Err(StorageError::UnexpectedRetryTimestamp)
-    ));
-
     // The SQL contract rejects resolutions the typed API cannot express.
     let raw = ctx
         .client
         .query_one(
-            "SELECT aegis.reconcile_activity($1, 'ConfirmedMaybe', NULL)",
+            "SELECT aegis.reconcile_activity($1, 'ConfirmedMaybe')",
             &[&ActivityId::new().as_uuid()],
         )
         .await;

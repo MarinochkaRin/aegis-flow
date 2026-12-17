@@ -14,15 +14,15 @@ All UUIDs line up with the public `flow-domain` newtypes. `attempt=0` in storage
 
 ## Operations in this milestone
 
-`aegis.claim_activity(worker, duration)` atomically selects one due Pending activity with a Running parent workflow using `FOR UPDATE OF a SKIP LOCKED`. It assigns a fresh UUID lease token, increments attempt, changes to Running and records an event. An empty result is **not** an error: no claimable work is available. Execution must begin **after** the transaction commits, never while holding the row lock.
+`aegis.claim_activity(worker, queue, lease_duration_us)` atomically selects one due activity -- `Pending` or `RetryWaiting`, in that queue, with a Running parent workflow and attempts remaining -- using `FOR UPDATE OF a SKIP LOCKED`. It assigns a fresh UUID lease token, increments attempt, sets the attempt's `execution_deadline`, changes to Running and records an event. An empty result is **not** an error: no claimable work is available. Execution must begin **after** the transaction commits, never while holding the row lock. See [activity data model](activity-data-model.md).
 
-`aegis.heartbeat_activity(id, token, duration)` renews a live lease without shortening it; a stale token or expired lease gets NULL.
+`aegis.heartbeat_activity(id, token, duration_us)` renews a live lease without shortening it, and never past the attempt's `execution_deadline`; a stale token, an expired lease or a passed deadline gets NULL. Heartbeating therefore cannot keep a hung attempt alive.
 
-`aegis.finish_activity(id, token, outcome, next_available_at)` accepts results only while the matching lease is live. It returns false for a stale/expired worker and writes an event after a successful state change. The caller must supply a durable timestamp when scheduling RetryableFailure; the retry-policy calculator is **not** implemented yet.
+`aegis.finish_activity(id, token, outcome, result, error_kind, error_message, retry_delay_us)` accepts results only while the matching lease is live, and stores the durable result or error atomically with the state change. It returns the resulting state, or NULL for a stale/expired worker, and writes an event. A `RetryableFailure` becomes `RetryWaiting` while the activity's persisted `max_attempts` allows another attempt and `Failed` once it does not: the engine owns that boundary, not the worker.
 
-`aegis.recover_expired(delay)` processes up to 100 expired rows per call, using each activity's originally persisted effect policy: safe work becomes RetryWaiting, side-effecting work becomes Ambiguous. Expiry is never evidence that an external effect failed.
+`aegis.recover_expired(delay_us, queue)` processes up to 100 lapsed rows per call, optionally within one queue, using each activity's originally persisted effect policy: safe work becomes RetryWaiting, side-effecting work becomes Ambiguous. A lapsed lease covers both a dead worker and an attempt that ran past its execution deadline, since the deadline caps the lease; the recorded error distinguishes the two. Expiry is never evidence that an external effect failed.
 
-`aegis.release_due_retries()` changes due RetryWaiting rows to Pending. It is an operation for a future scheduler to invoke; this milestone has **no** running scheduler.
+`aegis.create_workflow`, `aegis.start_workflow`, `aegis.enqueue_activity` and `aegis.complete_workflow` (added in `0003`) are the write path; `BEFORE INSERT` guards reject rows created any other way. `aegis.release_due_retries` was **removed** in `0003`: a due `RetryWaiting` activity is now claimed directly, so no sweeper stands between "due" and "claimable".
 
 `aegis.reconcile_activity(id, resolution, retry_delay)` (added in `0002`) is the only exit from `Ambiguous`. It accepts `ConfirmedSuccess`, `ConfirmedFailure` or `SafeToRetry`, transitions only from `Ambiguous`, and derives retry availability from `clock_timestamp()`. It takes no lease token: an `Ambiguous` activity has no owner, so there is nothing to fence. Concurrency is settled by the row lock plus the `state = 'Ambiguous'` predicate, so the first caller wins and the second gets `false`. A `false` result never means the external system was checked and found unchanged.
 
@@ -31,8 +31,8 @@ Both tables also carry `BEFORE UPDATE OF state` triggers (added in `0002`) that 
 ## Boundaries and unresolved work
 
 1. These SQL functions are a small executable contract for storage behavior, **not** a substitute for the next Rust `flow-storage-pg` adapter. Tests must eventually use real overlapping worker transactions to establish concurrency guarantees in practice.
-2. This version does not store Activity payloads, idempotency keys, executable code, error details, max attempts, exponential backoff, or workflow-stage orchestration. Each requires a deliberate schema/API design before real payment workloads are supported.
-3. `finish_activity` accepts a retryable result and a supplied timestamp; the future scheduler must enforce retry policy and attempt limits.
+2. `0003` added activity payloads, idempotency keys, error details, attempt budgets, exponential backoff and execution timeouts. Still absent: executable code, workflow-stage orchestration, per-queue concurrency limits and schedule-to-close deadlines.
+3. The retry delay is computed by the worker from the activity's persisted policy (`flow-domain::RetryPolicy`), while PostgreSQL enforces the attempt budget at claim and at completion.
 4. Reconciliation is implemented as of `0002` (`aegis.reconcile_activity`), but the *evidence* behind a resolution remains an application responsibility: neither lease expiry nor a simple timeout is proof of external failure. Who is allowed to reconcile, and how the evidence is recorded beyond the audit event, is still open.
 5. The events trigger rejects UPDATE/DELETE for ordinary use, but a production deployment also needs separate database ownership, least-privilege roles, migrations, and operational backup/recovery policies.
 6. SQL functions execute within the caller's transaction. Any claim transaction must be short and committed **before** any external work. Since DB time is sampled at statement execution, callers must not start work after an unbounded delay between claim and commit.
@@ -40,6 +40,6 @@ Both tables also carry `BEFORE UPDATE OF state` triggers (added in `0002`) that 
 
 ## Local tests
 
-`db/tests/smoke.sql` uses a transaction that rolls back its sample rows after checking single-worker claim exclusivity, fencing of stale tokens, heartbeats, expiry-to-Ambiguous, retry-safe recovery, new attempt/token on retry, immutable effect policy and audit events. This is a **smoke test**, not yet a concurrent multi-process test.
+`db/tests/smoke.sql` uses a transaction that rolls back its sample rows after checking the creation guards, the write path, idempotent enqueue, queue scoping, single-worker claim exclusivity, fencing of stale tokens, heartbeat bounds, expiry-to-Ambiguous, reconciliation evidence, direct retry claiming, the attempt budget, immutability and audit events. This is a **smoke test**, not a concurrent multi-process test.
 
 See `INSTALL.md` for the local Docker commands. The PostgreSQL dev container is bound to localhost:55432 to avoid colliding with an existing PostgreSQL service.

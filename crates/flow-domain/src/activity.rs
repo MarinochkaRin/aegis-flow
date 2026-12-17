@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActivityState {
     Pending,
     Running,
@@ -39,7 +39,9 @@ impl ActivityState {
                 | (Self::Running, Self::RetryWaiting)
                 | (Self::Running, Self::Failed)
                 | (Self::Running, Self::Ambiguous)
-                | (Self::RetryWaiting, Self::Pending)
+                // A due RetryWaiting activity is claimed directly. `0003`
+                // removed the sweeper that used to walk it back to Pending.
+                | (Self::RetryWaiting, Self::Running)
                 | (Self::Ambiguous, Self::Succeeded)
                 | (Self::Ambiguous, Self::RetryWaiting)
                 | (Self::Ambiguous, Self::Failed)
@@ -105,6 +107,12 @@ mod tests {
     #[test]
     fn running_activity_can_become_ambiguous() {
         assert!(ActivityState::Running.can_transition_to(ActivityState::Ambiguous));
+    }
+
+    #[test]
+    fn a_waiting_retry_is_claimed_without_returning_to_pending() {
+        assert!(ActivityState::RetryWaiting.can_transition_to(ActivityState::Running));
+        assert!(!ActivityState::RetryWaiting.can_transition_to(ActivityState::Pending));
     }
 
     #[test]
